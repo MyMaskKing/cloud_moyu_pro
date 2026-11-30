@@ -13,6 +13,7 @@ import { useAuthStore } from "./stores/auth";
 import { useDisguiseStore } from "./stores/disguise";
 import { usePetStore, PET_BUBBLE_H } from "./stores/pet";
 import { useUserScriptsStore } from "./stores/userscripts";
+import { useExtensionsStore } from "./stores/extensions";
 import { fetchRemoteConfig, DASHANG_IMAGES, LOCAL_FORCE_UPDATE_VERSION } from "./config/api";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import DisguiseOverlay from "./components/DisguiseOverlay.vue";
@@ -30,6 +31,7 @@ const auth = useAuthStore();
 const disguise = useDisguiseStore();
 const pet = usePetStore();
 const userScripts = useUserScriptsStore();
+const extensions = useExtensionsStore();
 
 // ────── 启动打赏弹窗(由远端配置 popDashang 控制) ──────
 const DASHANG_HIDE_KEY = "moyu-dashang-hidden";
@@ -258,6 +260,16 @@ async function syncUserScripts() {
     isFirstUserScriptsSync = false;
     return;
   }
+  await rebuildInlineTabs();
+}
+watch(() => userScripts.scripts, syncUserScripts, { deep: true });
+
+/**
+ * 销毁并重建所有已建窗的 inline/fullscreen 子窗,让建窗期固化的内容
+ * (initialization_script 用户脚本、extensions_path 浏览器扩展集)重新加载。
+ * 用户脚本热加载与浏览器扩展增删启停共用这一条路径,几何/遮罩/透明度处理一致。
+ */
+async function rebuildInlineTabs() {
   // 收集已建窗的 inline/fullscreen 标签,按当前 holder 几何逐个销毁+重建
   if (!holder.value) return;
   // 遮罩层(设置/打赏/更新弹窗)开着时,重建的子窗必须建为隐藏,否则独立 OS 子窗
@@ -294,7 +306,18 @@ async function syncUserScripts() {
   // 遮罩层开着时不做任何 show;等遮罩关闭时 watch(showSettings) 会按活跃 tab 恢复。
   if (!isMasked && tabs.activeId) await activateVisual(tabs.activeId);
 }
-watch(() => userScripts.scripts, syncUserScripts, { deep: true });
+
+// 浏览器扩展:扩展集在建窗时经 extensions_path 固化,增删启停后同样靠重建生效。
+// 冷启动 onMounted 的 refresh 只对账磁盘状态不重建(标签尚未首次建窗)。
+let isFirstExtensionsSync = true;
+function syncExtensions() {
+  if (isFirstExtensionsSync) {
+    isFirstExtensionsSync = false;
+    return;
+  }
+  void rebuildInlineTabs();
+}
+watch(() => extensions.extensions, syncExtensions, { deep: true });
 
 // 标题栏主题改动 → 立刻推给所有已打开的 popout/pip 子窗,无需重开
 watch(popoutTheme, () => {
@@ -652,6 +675,29 @@ async function syncCurrentTab() {
     id: t.id, x, y, width: rect.width, height: rect.height,
   });
 }
+
+// ────── 子窗原生跟随(Windows)──────
+// 是否启用 Rust wndproc 原生跟随:启用后主窗移动/缩放由原生在同一消息周期直接
+// SetWindowPos 嵌入态子窗,JS 的 onMoved/onResized 不再走 IPC,消除跟随滞后。
+let nativeFollow = false;
+
+/** 下发 holder 相对主窗客户区的物理像素边距,供 Rust 按实时客户区几何推算 holder 矩形 */
+async function pushHolderMetrics() {
+  if (!holder.value) return;
+  const rect = holder.value.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  await invoke("set_holder_metrics", {
+    offsetX: rect.left * dpr,
+    offsetY: rect.top * dpr,
+    marginRight: (window.innerWidth - rect.right) * dpr,
+    marginBottom: (window.innerHeight - rect.bottom) * dpr,
+  }).catch(() => {});
+}
+
+/** 当前嵌入态(inline/fullscreen)的 tab id,原生跟随时下发给 Rust 做 wndproc 定位集合 */
+const embeddedIds = computed(() =>
+  tabs.tabs.filter((t) => t.mode === "inline" || t.mode === "fullscreen").map((t) => t.id),
+);
 
 /** 视觉激活:先把位置摆好、再显示、最后 focus——顺序错任何一个都会有 bug */
 async function activateVisual(id: string) {
@@ -1126,6 +1172,20 @@ onMounted(async () => {
   // 若不等它就建子窗,build_userscript_boot 会读到空脚本集,导致冷启动后插件不运行
   // (热加载时数据已在内存,无此竞态)。首次同步只下发不重建,见 isFirstUserScriptsSync。
   await syncUserScripts();
+  // 浏览器扩展:以 Rust 磁盘扫描为可信源对账。Rust 建窗直接读 extensions/enabled
+  // 目录,不依赖前端 store;这里仅保证 UI 状态一致,且首次同步不触发重建。
+  await extensions.refresh();
+  // 平台能力探测:Windows 走 wndproc 原生跟随,其余平台回退 JS/IPC 跟随
+  nativeFollow = await invoke<boolean>("native_follow_enabled").catch(() => false);
+  if (nativeFollow) {
+    // 先下发一次 holder 边距与嵌入集合,保证首次拖动前 wndproc 已有正确数据
+    await pushHolderMetrics();
+    invoke("set_embedded_tabs", { ids: embeddedIds.value }).catch(() => {});
+  }
+  // 嵌入态 tab 集合变化(开/关/切模式)实时同步给 Rust,wndproc 据此决定移动哪些子窗
+  watch(embeddedIds, (ids) => {
+    if (nativeFollow) invoke("set_embedded_tabs", { ids }).catch(() => {});
+  })
   // 拉取远端启动配置:
   //  - forcedUpdate=true 且 lastUpdate.version 与本地不一致 → 弹强制更新(优先,不可关闭,不处理打赏)
   //  - 否则 popDashang=true 且未选"不再提示"时弹打赏窗
@@ -1160,6 +1220,8 @@ onMounted(async () => {
   });
   // 主窗口移动/缩放 → 根据当前 tab mode 同步
   const onWinChange = () => {
+    // Windows 原生跟随:wndproc 在同一原生消息周期直接定位子窗,JS 无需 IPC
+    if (nativeFollow) return;
     const t = tabs.active;
     if (!t) return;
     if (t.mode === "fullscreen") syncFullscreenTab(t.id);
@@ -1171,15 +1233,19 @@ onMounted(async () => {
   // holder 会随换壳伪装(fullscreen)等 v-if 分支重建,用 watch 把 RO 重连到当前节点;
   // 只在 onMounted 里 observe 一次会在分支切换后丢失监听,子窗不再随编辑区尺寸重对齐。
   ro = new ResizeObserver(() => {
-    if (tabs.active?.mode === "inline") syncCurrentTab();
+    // 原生跟随时只更新边距(纯移动不改变 holder 尺寸,RO 不会触发,零 IPC);
+    // 非 Windows 回退逐次 JS 定位
+    if (nativeFollow) pushHolderMetrics();
+    else if (tabs.active?.mode === "inline") syncCurrentTab();
   });
   watch(holder, (el, old) => {
     if (old) ro?.unobserve(old);
     if (el) {
       ro?.observe(el);
-      // 分支刚切完布局可能还没稳,补一帧再 sync,防止子窗停在旧位置
+      // 分支刚切完布局可能还没稳,补一帧再同步,防止子窗停在旧位置
       nextTick(() => {
-        if (tabs.active?.mode === "inline") syncCurrentTab();
+        if (nativeFollow) pushHolderMetrics();
+        else if (tabs.active?.mode === "inline") syncCurrentTab();
       });
     }
   }, { immediate: true });

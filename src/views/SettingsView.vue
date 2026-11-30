@@ -8,6 +8,7 @@ import type { DisguiseSkin } from "../stores/disguise";
 import { usePetStore, PET_MIN, PET_MAX, DEFAULT_PET_LINES } from "../stores/pet";
 import type { PetKind } from "../stores/pet";
 import { useUserScriptsStore } from "../stores/userscripts";
+import { useExtensionsStore } from "../stores/extensions";
 import { DASHANG_IMAGES } from "../config/api";
 import VipLock from "../components/VipLock.vue";
 import ZoomableImage from "../components/ZoomableImage.vue";
@@ -16,6 +17,7 @@ const auth = useAuthStore();
 const disguise = useDisguiseStore();
 const pet = usePetStore();
 const userScripts = useUserScriptsStore();
+const extStore = useExtensionsStore();
 
 // ────── 用户脚本(迷你油猴) ──────
 const scriptDraft = ref("");
@@ -39,6 +41,57 @@ function moveScript(id: string, dir: -1 | 1) {
 }
 function toggleScript(id: string, on: boolean) {
   userScripts.setEnabled(id, on);
+}
+
+// ────── 浏览器扩展(Edge/Chrome,仅 Windows) ──────
+const extUrlDraft = ref("");
+const extError = ref("");
+const extFileInput = ref<HTMLInputElement | null>(null);
+const extSourceLabel: Record<string, string> = { edge: "Edge", chrome: "Chrome", local: "本地" };
+
+async function addExtensionFromUrl() {
+  const url = extUrlDraft.value.trim();
+  if (!url || extStore.busy) return;
+  extError.value = "";
+  try {
+    await extStore.installFromUrl(url);
+    extUrlDraft.value = "";
+  } catch (e) {
+    extError.value = String(e);
+  }
+}
+function triggerExtFilePicker() {
+  extFileInput.value?.click();
+}
+async function onExtFilePicked(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  extError.value = "";
+  try {
+    await extStore.installFromFile(file);
+  } catch (e) {
+    extError.value = String(e);
+  } finally {
+    // 清空 value,允许重复选择同一个文件
+    input.value = "";
+  }
+}
+async function toggleExtension(id: string, on: boolean) {
+  extError.value = "";
+  try {
+    await extStore.setEnabled(id, on);
+  } catch (e) {
+    extError.value = String(e);
+  }
+}
+async function removeExtension(id: string) {
+  extError.value = "";
+  try {
+    await extStore.uninstall(id);
+  } catch (e) {
+    extError.value = String(e);
+  }
 }
 
 const dashangImages = DASHANG_IMAGES;
@@ -837,6 +890,52 @@ const transpKeyDisplay = computed(() => props.transparencyKey ? humanize(props.t
         </div>
       </div>
 
+      <!-- 浏览器扩展(Edge/Chrome,仅 Windows 显示) -->
+      <div v-if="extStore.supported" class="group">
+        <div class="group-title">🧩 浏览器扩展</div>
+        <div class="group-desc">
+          粘贴 Edge / Chrome 商店的扩展详情页链接安装，或导入本地
+          <code>.crx</code> / <code>.zip</code> 扩展包。扩展在标签页创建时加载，
+          <b>安装、启停或删除后，已打开的标签会自动刷新一次</b>。
+          广告拦截、翻译、样式类自动运行的扩展可正常工作；依赖工具栏弹窗（popup）或侧边栏的扩展在
+          WebView2 中无法使用。此为非商店官方安装渠道，扩展许可与安全请自行确认。
+        </div>
+        <div class="group-content">
+          <div class="row" style="align-items:flex-start">
+            <span class="label" style="padding-top:5px">已装扩展</span>
+            <div v-if="extStore.extensions.length" class="us-list">
+              <div v-for="ext in extStore.extensions" :key="ext.id" class="us-item">
+                <label class="us-check">
+                  <input type="checkbox" :checked="ext.enabled" @change="toggleExtension(ext.id, ($event.target as HTMLInputElement).checked)" />
+                  <span class="us-name">{{ ext.name }}<span class="ext-ver">v{{ ext.version }}</span></span>
+                </label>
+                <span class="us-meta" :title="ext.description || ''">{{ extSourceLabel[ext.source] || ext.source }}</span>
+                <button class="btn us-del" @click="removeExtension(ext.id)">删除</button>
+              </div>
+            </div>
+            <span v-else class="hint">还没有扩展。</span>
+          </div>
+          <div class="row" style="align-items:flex-start">
+            <span class="label" style="padding-top:5px">安装扩展</span>
+            <div style="display:flex;flex-direction:column;gap:6px;flex:1">
+              <div style="display:flex;gap:8px">
+                <input
+                  v-model="extUrlDraft"
+                  class="us-input"
+                  style="flex:1"
+                  placeholder="粘贴 Edge/Chrome 商店扩展详情页链接，回车安装"
+                  @keyup.enter="addExtensionFromUrl"
+                />
+                <button class="btn primary" :disabled="!extUrlDraft.trim() || extStore.busy" @click="addExtensionFromUrl">＋ 安装</button>
+                <button class="btn" :disabled="extStore.busy" @click="triggerExtFilePicker">本地导入</button>
+                <input ref="extFileInput" type="file" accept=".crx,.zip" style="display:none" @change="onExtFilePicked" />
+              </div>
+              <span v-if="extError" class="hint error">{{ extError }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- 打赏支持 -->
       <div class="group">
         <div class="group-title">☕ 支持云摸鱼</div>
@@ -1199,4 +1298,10 @@ code {
   line-height: 1.5;
 }
 .us-input:focus { outline: none; border-color: #58a6ff; }
+.ext-ver {
+  margin-left: 6px;
+  font-size: 10px;
+  color: #6e7681;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 </style>

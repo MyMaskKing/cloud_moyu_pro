@@ -55,4 +55,12 @@ commands.allow = [
     "is_pet_mode",
     "pet_say",
     "set_user_scripts",
+    "install_extension_from_url",
+    "install_extension_from_file",
+    "uninstall_extension",
+    "set_extension_enabled",
+    "list_extensions",
+    "set_holder_metrics",
+    "set_embedded_tabs",
+    "native_follow_enabled",
 ]

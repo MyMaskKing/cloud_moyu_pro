@@ -36,6 +36,11 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
 ] }
+# 浏览器扩展(Edge/Chrome):CRX 解包与本地扩展 ID 推导。
+# 三个 crate 均已在依赖树中(zip 的 deflate 复用现有 flate2),不引入新供应链。
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+base64 = "0.22"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

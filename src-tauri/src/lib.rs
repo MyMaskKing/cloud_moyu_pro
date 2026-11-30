@@ -2,6 +2,13 @@
 // M2:    多标签 + 画中画 PiP + 视频横屏一体化
 // M2 修复: capabilities 覆盖到 web-tab-* + opener scope 放开 http/https
 // M2 交互: popout 用系统标题栏可拖可关, close 事件切回 inline
+// 浏览器扩展分区(仅 Windows 实现)用到的标准库导入,非 Windows 为 stub,避免 unused 警告
+#[cfg(windows)]
+use std::fs;
+#[cfg(windows)]
+use std::io::Read;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -38,6 +45,34 @@ const RESIZE_BORDER_PX: i32 = 8;
 #[cfg(windows)]
 static ORIG_MAIN_WNDPROC: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+
+// ── 标签子窗原生跟随:主窗移动/缩放时在同一原生消息周期内直接定位嵌入态子窗 ──
+// 走 JS onMoved → 多次串行 IPC → async SetWindowPos 会有肉眼可见的跟随滞后;
+// 改由主窗 wndproc 拦截 WM_WINDOWPOSCHANGED/WM_SIZE,零 IPC 直接对齐 holder。
+/// 全局 AppHandle,供主窗 wndproc(无 app 上下文)获取窗口。
+#[cfg(windows)]
+static APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+/// holder 相对主窗客户区的物理像素边距(前端按 DPR 换算后下发)。
+#[cfg(windows)]
+#[derive(Clone, Copy, Default)]
+struct HolderMetrics {
+    offset_x: i32,
+    offset_y: i32,
+    margin_right: i32,
+    margin_bottom: i32,
+}
+#[cfg(windows)]
+static HOLDER_METRICS: Mutex<HolderMetrics> = Mutex::new(HolderMetrics {
+    offset_x: 0,
+    offset_y: 0,
+    margin_right: 0,
+    margin_bottom: 0,
+});
+
+/// 当前嵌入态(inline/fullscreen)的 tab id(存 id 非 label,wndproc 内用 tab_label 转换)。
+#[cfg(windows)]
+static EMBEDDED_TABS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[cfg(windows)]
 unsafe extern "system" fn resize_hit_wndproc(
@@ -84,7 +119,7 @@ unsafe extern "system" fn resize_hit_wndproc(
     }
 
     let orig = ORIG_MAIN_WNDPROC.load(std::sync::atomic::Ordering::Relaxed);
-    if orig != 0 {
+    let result = if orig != 0 {
         let proc: WNDPROC = Some(core::mem::transmute::<
             isize,
             unsafe extern "system" fn(
@@ -97,7 +132,14 @@ unsafe extern "system" fn resize_hit_wndproc(
         CallWindowProcW(proc, hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+
+    // WM_SIZE=0x0005 / WM_WINDOWPOSCHANGED=0x0047:原窗口过程处理完后客户区已是新几何,
+    // 在同一消息周期内把嵌入态子窗对齐 holder,实现零 IPC 的原生跟随(拖动/缩放都覆盖)。
+    if msg == 0x0005 || msg == 0x0047 {
+        sync_embedded_tabs_native();
     }
+    result
 }
 
 /// 给主窗装原生缩放边框(仅 Windows)。非 Windows no-op。
@@ -106,6 +148,8 @@ fn install_main_resize_border(app: &AppHandle) {
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_WNDPROC};
+        // wndproc 内通过全局 handle 取主窗/子窗(OnceLock 忽略重复 set)
+        let _ = APP_HANDLE.set(app.clone());
         let Some(win) = app.get_webview_window("main") else { return; };
         let Ok(raw) = win.hwnd() else { return; };
         let hwnd = HWND(raw.0 as *mut _);
@@ -118,6 +162,128 @@ fn install_main_resize_border(app: &AppHandle) {
     {
         let _ = app;
     }
+}
+
+/// 主窗移动/缩放消息里调用:把所有嵌入态子窗直接 SetWindowPos 到 holder 物理矩形。
+/// 拖动期最高频路径,严格短锁快照、零 IPC、零 await,不持锁做 Win32 调用。
+#[cfg(windows)]
+fn sync_embedded_tabs_native() {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    let Some(app) = APP_HANDLE.get() else { return; };
+    let Some(main_win) = app.get_webview_window("main") else { return; };
+    let Ok(raw) = main_win.hwnd() else { return; };
+    let main_hwnd = HWND(raw.0 as *mut _);
+
+    unsafe {
+        // 最小化时客户区几何无意义,跳过(恢复时会再来 WM_SIZE/WM_WINDOWPOSCHANGED)
+        if IsIconic(main_hwnd).as_bool() {
+            return;
+        }
+        let mut client = RECT::default();
+        if GetClientRect(main_hwnd, &mut client).is_err() {
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if !ClientToScreen(main_hwnd, &mut origin).as_bool() {
+            return;
+        }
+        let metrics = match HOLDER_METRICS.lock() {
+            Ok(g) => *g,
+            Err(_) => return,
+        };
+        let x = origin.x + metrics.offset_x;
+        let y = origin.y + metrics.offset_y;
+        let w = (client.right - client.left) - metrics.offset_x - metrics.margin_right;
+        let h = (client.bottom - client.top) - metrics.offset_y - metrics.margin_bottom;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        // 只在锁内取 id 快照,Win32 调用在锁外,避免与命令线程争用卡住 wndproc
+        let ids = match EMBEDDED_TABS.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        for id in ids {
+            let Some(tab_win) = app.get_webview_window(&tab_label(&id)) else { continue; };
+            let Ok(tab_raw) = tab_win.hwnd() else { continue; };
+            let tab_hwnd = HWND(tab_raw.0 as *mut _);
+            // 与 resize_web_tab 同一语义:不改 z 序、不抢焦点
+            let _ = SetWindowPos(tab_hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// 前端下发 holder 相对主窗客户区的物理像素边距(Windows 原生跟随用)。
+#[tauri::command]
+#[cfg(windows)]
+fn set_holder_metrics(
+    offset_x: f64,
+    offset_y: f64,
+    margin_right: f64,
+    margin_bottom: f64,
+) -> Result<(), String> {
+    let metrics = HolderMetrics {
+        offset_x: offset_x.round() as i32,
+        offset_y: offset_y.round() as i32,
+        margin_right: margin_right.round() as i32,
+        margin_bottom: margin_bottom.round() as i32,
+    };
+    match HOLDER_METRICS.lock() {
+        Ok(mut g) => {
+            *g = metrics;
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 前端下发当前嵌入态(inline/fullscreen)的 tab id 全集。
+#[tauri::command]
+#[cfg(windows)]
+fn set_embedded_tabs(ids: Vec<String>) -> Result<(), String> {
+    match EMBEDDED_TABS.lock() {
+        Ok(mut g) => {
+            *g = ids;
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 平台是否启用原生跟随(Windows=true);前端据此决定 onMoved 是否走 JS 路径。
+#[tauri::command]
+#[cfg(windows)]
+fn native_follow_enabled() -> bool {
+    true
+}
+
+// ── 非 Windows:无 wndproc 子类方案,命令 no-op,前端回退原 JS/IPC 跟随 ──
+#[tauri::command]
+#[cfg(not(windows))]
+fn set_holder_metrics(
+    _offset_x: f64,
+    _offset_y: f64,
+    _margin_right: f64,
+    _margin_bottom: f64,
+) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+fn set_embedded_tabs(_ids: Vec<String>) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+fn native_follow_enabled() -> bool {
+    false
 }
 
 
@@ -526,6 +692,537 @@ fn build_userscript_boot() -> String {
         json = json,
         require_json = require_json
     )
+}
+
+// ────── 浏览器扩展(Edge/Chrome,WebView2 仅 Windows 支持) ──────
+//
+// WebView2 官方不支持商店内安装(设计如此),只接受本地"解压扩展目录"。
+// 本模块负责:商店页面 URL → 下载 CRX → 剥 CRX 头 → 解 ZIP(防 zip-slip)
+// → 校验 manifest → 就位于 app_data/extensions/enabled/<id>;open_web_tab
+// 建窗时通过 Tauri 封装的 browser_extensions_enabled + extensions_path 加载。
+// 扩展为 profile 级,所有 web-tab 子窗共享;增删启停后由前端销毁重建子窗生效
+// (与用户脚本热加载同模式)。目录布局:
+//   extensions/enabled/<id>/   wry extensions_path 指向这里
+//   extensions/disabled/<id>/  停用 = 移出加载根目录
+//   extensions/staging/        下载/解压中转,成败都清理
+#[cfg(windows)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledExtension {
+    id: String,
+    name: String,
+    version: String,
+    description: Option<String>,
+    /// edge | chrome | local
+    source: String,
+    source_url: Option<String>,
+    enabled: bool,
+    installed_at: i64,
+}
+
+/// 随扩展目录落盘的 sidecar 元信息(manifest 本身不含来源/安装时间)。
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtMetaFile {
+    source: String,
+    source_url: Option<String>,
+    installed_at: i64,
+}
+
+#[cfg(windows)]
+struct ManifestInfo {
+    name: String,
+    version: String,
+    description: Option<String>,
+    key: Option<String>,
+}
+
+#[cfg(windows)]
+fn ext_root(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join("extensions"))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn ext_enabled_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(ext_root(app)?.join("enabled"))
+}
+
+#[cfg(windows)]
+fn ext_disabled_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(ext_root(app)?.join("disabled"))
+}
+
+#[cfg(windows)]
+fn ext_staging_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(ext_root(app)?.join("staging"))
+}
+
+/// 启动时预创建三个目录。wry 的 load_extensions 对 extensions_path 直接
+/// fs::read_dir(...)?,目录不存在会让建窗整体失败——即使一个扩展都没装。
+fn ensure_extension_dirs(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        for dir in [ext_enabled_dir(app)?, ext_disabled_dir(app)?, ext_staging_dir(app)?] {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 从任意字符串里扫描 32 位 [a-p] 扩展 ID(商店详情页 URL 路径中明文携带)。
+#[cfg(windows)]
+fn extract_ext_id(s: &str) -> Option<String> {
+    s.split(|c: char| !('a'..='p').contains(&c))
+        .find(|seg| seg.len() == 32)
+        .map(|seg| seg.to_string())
+}
+
+/// 识别商店页面 URL,返回 (扩展 ID, 来源渠道)。
+#[cfg(windows)]
+fn parse_store_url(url: &str) -> Result<(String, String), String> {
+    let parsed = url::Url::parse(url).map_err(|_| "无法解析该链接,请粘贴完整的商店页面 URL".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    let source = if host.contains("microsoftedge.microsoft.com") {
+        "edge"
+    } else if host.contains("chromewebstore.google.com") || host.contains("chrome.google.com") {
+        "chrome"
+    } else {
+        return Err("仅支持 Edge 附加组件商店或 Chrome 网上应用店的链接".to_string());
+    };
+    let id = extract_ext_id(url)
+        .ok_or_else(|| "链接中未找到 32 位扩展 ID,请确认复制的是扩展详情页".to_string())?;
+    Ok((id, source.to_string()))
+}
+
+#[cfg(windows)]
+fn crx_download_url(source: &str, id: &str) -> String {
+    if source == "edge" {
+        format!(
+            "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=chromiumcrx&x=id%3D{id}%26installsource%3Dondemand%26uc"
+        )
+    } else {
+        format!(
+            "https://clients2.google.com/service/update2/crx?response=redirect&acceptformat=crx2,crx3&prodversion=130.0.0.0&x=id%3D{id}%26installsource%3Dondemand%26uc"
+        )
+    }
+}
+
+/// 剥 CRX 文件头,返回内部 ZIP 负载的起始切片。
+/// CRX2: magic(4)+version(4)+pubkey_len(4)+sig_len(4)+pubkey+sig+zip
+/// CRX3: magic(4)+version(4)+header_len(4)+header+zip
+#[cfg(windows)]
+fn strip_crx_header(data: &[u8]) -> Result<&[u8], String> {
+    if data.len() < 8 || &data[0..4] != b"Cr24" {
+        return Err("文件不是有效的 CRX 扩展包".to_string());
+    }
+    let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let zip_start = match version {
+        2 => {
+            if data.len() < 16 {
+                return Err("CRX2 头部不完整".to_string());
+            }
+            let pubkey_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+            let sig_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+            16usize + pubkey_len + sig_len
+        }
+        3 => {
+            if data.len() < 12 {
+                return Err("CRX3 头部不完整".to_string());
+            }
+            let header_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+            12usize + header_len
+        }
+        other => return Err(format!("不支持的 CRX 版本: {other}")),
+    };
+    if zip_start >= data.len() {
+        return Err("CRX 头部长度异常,未找到 ZIP 负载".to_string());
+    }
+    Ok(&data[zip_start..])
+}
+
+/// Chromium 扩展 ID 算法:SHA256 前 16 字节,每字节高低 4 位各映射一个 a-p 字符。
+#[cfg(windows)]
+fn ext_id_from_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest
+        .iter()
+        .take(16)
+        .flat_map(|b| [b >> 4, b & 0x0f])
+        .map(|n| (b'a' + n) as char)
+        .collect()
+}
+
+/// manifest.key(base64 DER 公钥)推导扩展 ID;无 key 或解码失败返回 None。
+#[cfg(windows)]
+fn ext_id_from_manifest_key(key_b64: &str) -> Option<String> {
+    use base64::Engine;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(key_b64.trim())
+        .ok()?;
+    Some(ext_id_from_hash(&der))
+}
+
+/// 解压 ZIP 到目标目录。enclosed_name 会把绝对路径/含 .. 越界的条目判为 None,
+/// 从根上挡掉 zip-slip。
+#[cfg(windows)]
+fn unzip_to(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let cursor = std::io::Cursor::new(zip_bytes);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("无法解压扩展包: {e}"))?;
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = file.enclosed_name() else {
+            return Err("扩展包含非法路径(目录穿越),已拦截".to_string());
+        };
+        let out = dest.join(rel);
+        if file.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        fs::write(&out, &buf).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 定位扩展根目录:manifest.json 直接在解压根,或唯一一层子目录内。
+#[cfg(windows)]
+fn find_ext_root(staging: &Path) -> Result<PathBuf, String> {
+    if staging.join("manifest.json").is_file() {
+        return Ok(staging.to_path_buf());
+    }
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(staging).map_err(|e| e.to_string())? {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        if p.is_dir() && p.join("manifest.json").is_file() {
+            dirs.push(p);
+        }
+    }
+    match dirs.len() {
+        1 => Ok(dirs.pop().unwrap()),
+        _ => Err("扩展包结构异常:找不到唯一的 manifest.json".to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn read_manifest(root: &Path) -> Result<ManifestInfo, String> {
+    let raw = fs::read(root.join("manifest.json")).map_err(|e| format!("读取 manifest.json 失败: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("manifest.json 格式错误: {e}"))?;
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .ok_or("manifest 缺少 name 字段")?
+        .to_string();
+    let version = v
+        .get("version")
+        .and_then(|x| x.as_str())
+        .ok_or("manifest 缺少 version 字段")?
+        .to_string();
+    if v.get("manifest_version").and_then(|x| x.as_u64()).is_none() {
+        return Err("manifest 缺少 manifest_version 字段".to_string());
+    }
+    let description = v
+        .get("description")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.starts_with("__MSG_"))
+        .map(|s| s.to_string());
+    let key = v
+        .get("key")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    Ok(ManifestInfo { name, version, description, key })
+}
+
+#[cfg(windows)]
+fn dir_modified_millis(p: &Path) -> i64 {
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 安装流程的公共实现(阻塞 IO,只在 spawn_blocking 里调用)。
+/// id_hint:商店安装传入 URL 解析出的 ID;本地导入为 None,改由 manifest.key
+/// 或 ZIP 内容哈希推导确定性 ID。
+#[cfg(windows)]
+fn install_extension_bytes(
+    app: &AppHandle,
+    data: &[u8],
+    source: &str,
+    source_url: Option<&str>,
+    id_hint: Option<&str>,
+) -> Result<InstalledExtension, String> {
+    ensure_extension_dirs(app)?;
+    // CRX 剥头;非 Cr24 开头(本地 .zip)整体当 ZIP 宽容处理
+    let zip_bytes: &[u8] = if data.len() >= 4 && &data[0..4] == b"Cr24" {
+        strip_crx_header(data)?
+    } else {
+        data
+    };
+
+    let staging = ext_staging_dir(app)?.join(format!("stg_{}", now_millis()));
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<InstalledExtension, String> {
+        unzip_to(zip_bytes, &staging)?;
+        let root = find_ext_root(&staging)?;
+        let manifest = read_manifest(&root)?;
+
+        let id = id_hint
+            .map(|s| s.to_string())
+            .or_else(|| manifest.key.as_deref().and_then(ext_id_from_manifest_key))
+            .unwrap_or_else(|| ext_id_from_hash(zip_bytes));
+
+        // 覆盖安装:先清掉 enabled/disabled 里的旧目录
+        let enabled_dir = ext_enabled_dir(app)?;
+        let disabled_dir = ext_disabled_dir(app)?;
+        let _ = fs::remove_dir_all(enabled_dir.join(&id));
+        let _ = fs::remove_dir_all(disabled_dir.join(&id));
+
+        let target = enabled_dir.join(&id);
+        fs::rename(&root, &target).map_err(|e| format!("扩展就位失败: {e}"))?;
+
+        let installed_at = now_millis();
+        let meta = ExtMetaFile {
+            source: source.to_string(),
+            source_url: source_url.map(|s| s.to_string()),
+            installed_at,
+        };
+        fs::write(
+            target.join(".moyu-meta.json"),
+            serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // i18n 占位名(__MSG_***)无法在不解析 _locales 的情况下还原,回退为 ID
+        let name = if manifest.name.starts_with("__MSG_") {
+            id.clone()
+        } else {
+            manifest.name
+        };
+        Ok(InstalledExtension {
+            id,
+            name,
+            version: manifest.version,
+            description: manifest.description,
+            source: source.to_string(),
+            source_url: source_url.map(|s| s.to_string()),
+            enabled: true,
+            installed_at,
+        })
+    })();
+    // 无论成败清理中转目录
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+#[cfg(windows)]
+fn scan_ext_dir(
+    app: &AppHandle,
+    enabled: bool,
+    out: &mut Vec<InstalledExtension>,
+) -> Result<(), String> {
+    let base = if enabled {
+        ext_enabled_dir(app)?
+    } else {
+        ext_disabled_dir(app)?
+    };
+    if !base.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
+        let dir = entry.map_err(|e| e.to_string())?.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        // 坏目录(manifest 缺失/损坏)跳过,不阻断整个列表
+        let Ok(manifest) = read_manifest(&dir) else { continue };
+        let id = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let meta = fs::read(dir.join(".moyu-meta.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ExtMetaFile>(&b).ok());
+        let (source, source_url, installed_at) = meta
+            .map(|m| (m.source, m.source_url, m.installed_at))
+            .unwrap_or_else(|| ("local".to_string(), None, dir_modified_millis(&dir)));
+        let name = if manifest.name.starts_with("__MSG_") {
+            id.clone()
+        } else {
+            manifest.name
+        };
+        out.push(InstalledExtension {
+            id,
+            name,
+            version: manifest.version,
+            description: manifest.description,
+            source,
+            source_url,
+            enabled,
+            installed_at,
+        });
+    }
+    Ok(())
+}
+
+/// 商店 URL 安装:解析 ID → 下载 CRX → 通用解包流程。
+#[tauri::command]
+#[cfg(windows)]
+async fn install_extension_from_url(
+    app: AppHandle,
+    url: String,
+) -> Result<InstalledExtension, String> {
+    let (id, source) = parse_store_url(&url)?;
+    let download = crx_download_url(&source, &id);
+    let source_for_blocking = source.clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        // 100MB 上限,防止异常响应撑爆内存
+        let resp = ureq::get(&download)
+            .timeout(Duration::from_secs(60))
+            .call();
+        match resp {
+            Ok(r) => {
+                let mut buf = Vec::new();
+                r.into_reader()
+                    .take(100 * 1024 * 1024)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                if buf.len() < 8 {
+                    return Err("下载内容不完整".to_string());
+                }
+                Ok(buf)
+            }
+            // Chrome 端点在受限区域稳定返回 204:给出可操作的中文引导
+            Err(ureq::Error::Status(204, _)) if source_for_blocking == "chrome" => Err(
+                "Chrome 商店在当前网络环境不可用(HTTP 204),请在代理环境重试,或改用本地 .crx 导入".to_string(),
+            ),
+            Err(e) => Err(format!("下载扩展失败: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        install_extension_bytes(&app, &bytes, &source, Some(&url), Some(&id))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 本地 .crx/.zip 导入:前端读文件为字节数组传入,类型由 magic 判断。
+#[tauri::command]
+#[cfg(windows)]
+async fn install_extension_from_file(
+    app: AppHandle,
+    file_name: String,
+    data: Vec<u8>,
+) -> Result<InstalledExtension, String> {
+    let _ = file_name;
+    tauri::async_runtime::spawn_blocking(move || {
+        install_extension_bytes(&app, &data, "local", None, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[cfg(windows)]
+async fn uninstall_extension(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = fs::remove_dir_all(ext_enabled_dir(&app)?.join(&id));
+        let _ = fs::remove_dir_all(ext_disabled_dir(&app)?.join(&id));
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 启停 = 在 enabled/disabled 两个目录间移动,重建子窗后生效。
+#[tauri::command]
+#[cfg(windows)]
+async fn set_extension_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let enabled_dir = ext_enabled_dir(&app)?;
+        let disabled_dir = ext_disabled_dir(&app)?;
+        let (from, to) = if enabled {
+            (&disabled_dir, &enabled_dir)
+        } else {
+            (&enabled_dir, &disabled_dir)
+        };
+        let src = from.join(&id);
+        if !src.exists() {
+            return Ok(()); // 幂等:目标状态已满足
+        }
+        let _ = fs::remove_dir_all(to.join(&id));
+        fs::rename(&src, to.join(&id)).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[cfg(windows)]
+fn list_extensions(app: AppHandle) -> Result<Vec<InstalledExtension>, String> {
+    let mut out = Vec::new();
+    scan_ext_dir(&app, true, &mut out)?;
+    scan_ext_dir(&app, false, &mut out)?;
+    Ok(out)
+}
+
+// ── 非 Windows:WKWebView 内核不支持 Chromium 扩展,命令统一报错,UI 入口隐藏 ──
+#[tauri::command]
+#[cfg(not(windows))]
+async fn install_extension_from_url(_url: String) -> Result<(), String> {
+    Err("浏览器扩展仅支持 Windows".to_string())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+async fn install_extension_from_file(_file_name: String, _data: Vec<u8>) -> Result<(), String> {
+    Err("浏览器扩展仅支持 Windows".to_string())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+async fn uninstall_extension(_id: String) -> Result<(), String> {
+    Err("浏览器扩展仅支持 Windows".to_string())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+async fn set_extension_enabled(_id: String, _enabled: bool) -> Result<(), String> {
+    Err("浏览器扩展仅支持 Windows".to_string())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+fn list_extensions() -> Result<Vec<()>, String> {
+    Err("浏览器扩展仅支持 Windows".to_string())
 }
 
 // ────── M5: 工作进程监测 ──────
@@ -1102,7 +1799,7 @@ async fn open_web_tab(
     // 重建该标签的子窗(见 App.vue syncUserScripts),重建即拿到最新脚本,实现热加载。
     let init_script = init_script + &build_userscript_boot();
 
-    let win = WebviewWindowBuilder::new(&app, &label, parsed)
+    let win_builder = WebviewWindowBuilder::new(&app, &label, parsed)
         .parent(&main).map_err(|e| e.to_string())?
         .decorations(false)
         .resizable(false)
@@ -1111,7 +1808,35 @@ async fn open_web_tab(
         .position(x, y)
         .initialization_script(init_script)
         .user_agent(WEB_TAB_USER_AGENT)
-        .visible(want_show)
+        .visible(want_show);
+
+    // 浏览器扩展(仅 Windows):外链子窗统一使用独立 data directory。
+    // WebView2 要求同一 data dir 上 AreBrowserExtensionsEnabled 等环境选项在所有
+    // webview 间取值一致;主窗走默认 data dir 且未开扩展,若子窗在共享 dir 上开启
+    // 扩展会造成环境冲突,子窗建成后即被销毁(表现为网页一闪即退)。独立 profile 让
+    // 所有 web-tab 在一致的 enabled=true 环境下彼此共享 cookies/存储,并与主窗隔离。
+    // enabled 目录由 setup 预创建(wry 对不存在的 extensions_path 会 read_dir 报错)。
+    #[cfg(windows)]
+    let win_builder = {
+        let ext_profile = app
+            .path()
+            .app_local_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("web-tabs-profile");
+        fs::create_dir_all(&ext_profile).map_err(|e| e.to_string())?;
+        let extensions_enabled_path = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("extensions")
+            .join("enabled");
+        win_builder
+            .data_directory(ext_profile)
+            .browser_extensions_enabled(true)
+            .extensions_path(extensions_enabled_path)
+    };
+
+    let win = win_builder
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -2248,8 +2973,20 @@ pub fn run() {
             set_user_scripts,
             us_xhr,
             us_open_in_tab,
+            install_extension_from_url,
+            install_extension_from_file,
+            uninstall_extension,
+            set_extension_enabled,
+            list_extensions,
+            set_holder_metrics,
+            set_embedded_tabs,
+            native_follow_enabled,
         ])
         .setup(move |app| {
+            // 预创建浏览器扩展目录(enabled/disabled/staging),避免空目录时 wry 建窗失败
+            if let Err(e) = ensure_extension_dirs(app.handle()) {
+                eprintln!("[moyu] ensure extension dirs failed: {e}");
+            }
             // 主窗无边框缩放:挂 WM_NCHITTEST 子类,边缘 8px 原生可拉伸(必须在 show 前装好)
             install_main_resize_border(app.handle());
             if let Some(win) = app.get_webview_window("main") {
@@ -2283,4 +3020,132 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(all(test, windows))]
+mod extension_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn parse_store_url_extracts_id_and_source() {
+        let (id, source) = parse_store_url(
+            "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/odfafepnkmbhccpbejgmiehpchacaeak",
+        )
+        .unwrap();
+        assert_eq!(id, "odfafepnkmbhccpbejgmiehpchacaeak");
+        assert_eq!(source, "edge");
+
+        let (id2, source2) = parse_store_url(
+            "https://chromewebstore.google.com/detail/ublockorigin/cjpalhdlnbpafiamejdnhcphjbkeiagm",
+        )
+        .unwrap();
+        assert_eq!(id2, "cjpalhdlnbpafiamejdnhcphjbkeiagm");
+        assert_eq!(source2, "chrome");
+    }
+
+    #[test]
+    fn parse_store_url_rejects_unknown_host() {
+        assert!(parse_store_url("https://example.com/odfafepnkmbhccpbejgmiehpchacaeak").is_err());
+        assert!(parse_store_url("not a url").is_err());
+    }
+
+    #[test]
+    fn strip_crx_header_handles_v2_v3_and_bad_magic() {
+        // CRX3: magic + version=3 + header_len=5 + 5 字节 header + ZIP 负载
+        let mut crx3 = b"Cr24".to_vec();
+        crx3.extend_from_slice(&3u32.to_le_bytes());
+        crx3.extend_from_slice(&5u32.to_le_bytes());
+        crx3.extend_from_slice(b"hdr12");
+        crx3.extend_from_slice(b"ZIPDATA");
+        assert_eq!(strip_crx_header(&crx3).unwrap(), b"ZIPDATA");
+
+        // CRX2: magic + version=2 + pubkey_len=2 + sig_len=1 + 3 字节 + ZIP 负载
+        let mut crx2 = b"Cr24".to_vec();
+        crx2.extend_from_slice(&2u32.to_le_bytes());
+        crx2.extend_from_slice(&2u32.to_le_bytes());
+        crx2.extend_from_slice(&1u32.to_le_bytes());
+        crx2.extend_from_slice(b"abc");
+        crx2.extend_from_slice(b"ZIPDATA");
+        assert_eq!(strip_crx_header(&crx2).unwrap(), b"ZIPDATA");
+
+        assert!(strip_crx_header(b"NOPE123456").is_err());
+    }
+
+    #[test]
+    fn ext_id_from_hash_matches_chromium_mapping() {
+        // 空串 SHA256 前 16 字节,每 nibble 映射 a-p;同时校验长度/字符集/确定性
+        let id = ext_id_from_hash(b"");
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| ('a'..='p').contains(&c)));
+        assert_eq!(ext_id_from_hash(b"x"), ext_id_from_hash(b"x"));
+    }
+
+    #[test]
+    fn unzip_rejects_path_traversal() {
+        // 构造含 ../evil.txt 条目的 ZIP(Stored 不压缩)
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("../evil.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = std::env::temp_dir().join(format!("moyu_ext_ziptest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).unwrap();
+        let result = unzip_to(&buf, &dest);
+        assert!(result.is_err(), "含目录穿越的 ZIP 必须被拒绝");
+        assert!(!dest.parent().unwrap().join("evil.txt").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn unzip_normal_package_and_read_manifest() {
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("manifest.json", opts).unwrap();
+            zw.write_all(br#"{"name":"t","version":"1.0","manifest_version":3}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = std::env::temp_dir().join(format!("moyu_ext_ok_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).unwrap();
+        unzip_to(&buf, &dest).unwrap();
+        let root = find_ext_root(&dest).unwrap();
+        assert!(root.join("manifest.json").is_file());
+        let manifest = read_manifest(&root).unwrap();
+        assert_eq!(manifest.name, "t");
+        assert_eq!(manifest.version, "1.0");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    #[ignore = "需联网:手动验证真实 Edge 商店 CRX 的下载→剥头→解压→manifest 全链路"]
+    fn real_edge_crx_end_to_end() {
+        // uBlock Origin 的 Edge 扩展 ID
+        let url = crx_download_url("edge", "odfafepnkmbhccpbejgmiehpchacaeak");
+        let resp = ureq::get(&url)
+            .timeout(Duration::from_secs(60))
+            .call()
+            .unwrap();
+        let mut data = Vec::new();
+        resp.into_reader().read_to_end(&mut data).unwrap();
+        assert_eq!(&data[0..4], b"Cr24", "真实商店包必须是 CRX 格式");
+        let zip_bytes = strip_crx_header(&data).unwrap();
+        let dest = std::env::temp_dir().join(format!("moyu_ext_real_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).unwrap();
+        unzip_to(zip_bytes, &dest).unwrap();
+        let root = find_ext_root(&dest).unwrap();
+        let manifest = read_manifest(&root).unwrap();
+        assert!(!manifest.name.is_empty());
+        assert!(!manifest.version.is_empty());
+        let _ = fs::remove_dir_all(&dest);
+    }
 }
